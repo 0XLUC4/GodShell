@@ -17,11 +17,52 @@ const CONTROL_WIDTH: f32 = 46.0;
 const CLOSE_RED: u32 = 0xc42b1c;
 const MAX_FONT: f32 = 32.0;
 const MIN_FONT: f32 = 9.0;
+/// How often the F7 counter is redrawn; it runs far faster than it can be shown.
+const COUNTER_TICK: Duration = Duration::from_millis(100);
+
+/// The looping counter F7 latches, shown as TempleOS shows it.
+struct GodCounter {
+    _tick: Task<()>,
+}
+
+impl GodCounter {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(COUNTER_TICK).await;
+                let redrawn = this.update_in(cx, |_, window, cx| {
+                    if window.is_window_active() {
+                        cx.notify();
+                    }
+                });
+                if redrawn.is_err() {
+                    break;
+                }
+            }
+        });
+        Self { _tick: tick }
+    }
+}
+
+impl Render for GodCounter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_shrink_0()
+            .mr_2()
+            .gap_3()
+            .font_family(cx.global::<TermFont>().family.clone())
+            .text_xs()
+            .text_color(Palette::of(cx).text_dim)
+            .child(format!("Timer:{:06X}", crate::bible::timer()))
+            .child(format!("Latch:{:06X}", crate::bible::latch()))
+    }
+}
 
 pub struct GodShell {
     tabs: Vec<Entity<Terminal>>,
     active: usize,
     window_title: String,
+    counter: Entity<GodCounter>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,6 +93,7 @@ impl GodShell {
             tabs: Vec::new(),
             active: 0,
             window_title: String::new(),
+            counter: cx.new(|cx| GodCounter::new(window, cx)),
             _subscriptions: vec![keys],
         };
         app.open_tab(window, cx);
@@ -290,6 +332,7 @@ impl GodShell {
                     .on_click(cx.listener(|this, _, window, cx| this.open_tab(window, cx))),
             )
             .child(drag_area())
+            .child(self.counter.clone())
             .child(
                 bar_button(
                     "theme",
