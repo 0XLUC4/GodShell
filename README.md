@@ -16,6 +16,7 @@ GodShell does not wrap PowerShell, cmd or Bash. It parses and runs command lines
 - **Own shell language** with quotes, variables, `~` expansion and `*` / `?` wildcards.
 - **Pipes and redirections**: `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`.
 - **Command chaining**: `;`, `&&`, `||`.
+- **Word of God**: press `F7` to type a random word from the original [TempleOS vocabulary](https://github.com/cia-foundation/TempleOS/blob/archive/Adam/God/Vocab.DD) (public domain).
 - **Persistent session settings**: theme, font size, window size and up to 2,000 history entries.
 
 ## Builtin commands

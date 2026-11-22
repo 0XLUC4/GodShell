@@ -4,6 +4,7 @@
 mod ansi;
 mod app;
 mod assets;
+mod bible;
 mod settings;
 mod shell;
 mod terminal;

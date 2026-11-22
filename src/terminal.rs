@@ -406,6 +406,11 @@ impl Terminal {
             cx.notify();
             return true;
         }
+        // Full-screen programs (`vim`, `htop`…) keep F7 for themselves.
+        if name == "f7" && mods == Modifiers::default() && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.type_text(&format!("{} ", crate::bible::random_word()), cx);
+            return true;
+        }
         if let Some(job) = self.pty() {
             let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
             let Some(bytes) = pty_key(key, app_cursor) else {

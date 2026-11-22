@@ -116,6 +116,7 @@ pub fn run(args: &[String], io: Io, err: &mut Vec<u8>, state: &mut State) -> i32
                 io.out,
                 "Join commands with | && || ; and send output with > >> 2> 2>&1 <.",
             );
+            say(io.out, "Press F7 to type a random word from the TempleOS vocabulary.");
             Ok(0)
         }
         "history" => {
