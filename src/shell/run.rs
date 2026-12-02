@@ -131,6 +131,67 @@ fn hide(command: &mut Command) {
     }
 }
 
+thread_local! {
+    static SCRIPT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Replace an alias at the front of `args`, then any alias it points at.
+fn expand_alias(mut args: Vec<String>, state: &State) -> Vec<String> {
+    for _ in 0..16 {
+        let Some(value) = args.first().and_then(|name| state.aliases.get(name)) else {
+            break;
+        };
+        let mut words: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+        if words.is_empty() {
+            break;
+        }
+        words.extend(args.into_iter().skip(1));
+        args = words;
+    }
+    args
+}
+
+/// Run the lines of a script, one after the other, as `source` and `eval` do.
+fn run_script(text: &str, state: &mut State, effects: &mut Effects, shared: &Shared) -> i32 {
+    let depth = SCRIPT_DEPTH.with(|depth| {
+        let next = depth.get() + 1;
+        depth.set(next);
+        next
+    });
+    if depth > 16 {
+        SCRIPT_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        shared.error("godshell: too many nested scripts\n".to_owned());
+        return 1;
+    }
+    let mut status = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match super::parse::parse(line) {
+            Ok(parsed) => {
+                let (next, asked) = run_line(&parsed, state.clone(), shared);
+                *state = next;
+                effects.clear |= asked.clear;
+                if asked.exit.is_some() {
+                    effects.exit = asked.exit;
+                }
+                status = state.status;
+                if effects.exit.is_some() || shared.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            Err(message) => {
+                shared.error(format!("godshell: {message}\n"));
+                status = 1;
+            }
+        }
+    }
+    SCRIPT_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    status
+}
+
 fn run_line(line: &Line, mut state: State, shared: &Shared) -> (State, Effects) {
     let mut effects = Effects::default();
     for (connector, pipeline) in line {
@@ -233,6 +294,30 @@ fn run_pipeline(
             .iter()
             .flat_map(|word| state.expand(word))
             .collect();
+        let args = expand_alias(args, state);
+        if matches!(args.first().map(String::as_str), Some("source" | "." | "eval")) {
+            let script = match args[0].as_str() {
+                "source" | "." => {
+                    let Some(file) = args.get(1) else {
+                        shared.error(format!("godshell: {}: expected a file\n", args[0]));
+                        last = Last::Status(1);
+                        continue;
+                    };
+                    match fs::read_to_string(state.resolve(file)) {
+                        Ok(text) => text,
+                        Err(err) => {
+                            shared.error(format!("godshell: {file}: {err}\n"));
+                            last = Last::Status(1);
+                            continue;
+                        }
+                    }
+                }
+                _ => args[1..].join(" "),
+            };
+            let status = run_script(&script, state, effects, shared);
+            last = Last::Status(status);
+            continue;
+        }
         let mut targets = match open_targets(&command.redirects, state) {
             Ok(targets) => targets,
             Err(message) => {
@@ -444,6 +529,30 @@ mod tests {
     }
 
     #[test]
+    fn the_new_built_ins_work_in_a_line() {
+        let root = std::env::temp_dir().join(format!("godshell-line-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut state = State::new();
+        state.cwd = root.clone();
+        let (text, state) = run(
+            "mkdir -p src/deep && echo a,b,c > src/deep/x.csv && echo 'fn main() {}' > src/m.rs \
+             && find src -name '*.csv' && cut -d , -f 2 src/deep/x.csv \
+             && echo hello | tr a-z A-Z | tee shout.txt && cat shout.txt \
+             && pushd src && basename $PWD || echo failed",
+            state,
+        );
+        assert!(text.contains("src/deep/x.csv\n"), "{text}");
+        assert!(text.contains("b\n"), "{text}");
+        assert_eq!(text.matches("HELLO").count(), 2, "{text}");
+        assert_eq!(state.cwd, crate::shell::clean(root.join("src").canonicalize().unwrap()));
+        let (text, state) = run("popd && rmdir src/deep || echo not-empty", state);
+        assert!(text.contains("not-empty"), "{text}");
+        assert_eq!(state.cwd, crate::shell::clean(root.canonicalize().unwrap()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn pipes_connectors_and_redirects() {
         let root = std::env::temp_dir().join(format!("godshell-run-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -466,5 +575,20 @@ mod tests {
         let (text, state) = run("cargo --version | grep cargo", State::new());
         assert_eq!(state.status, 0, "{text}");
         assert!(text.contains("cargo"), "{text}");
+    }
+
+    #[test]
+    fn aliases_and_scripts_run() {
+        let root = std::env::temp_dir().join(format!("godshell-script-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("s.sh"), "echo one\necho two\n").unwrap();
+        let mut state = State::new();
+        state.cwd = root.clone();
+        state.aliases.insert("say".to_owned(), "echo".to_owned());
+        let (text, state) = run("say hello && source s.sh && eval echo done", state);
+        assert_eq!(text, "hello\none\ntwo\ndone\n");
+        assert_eq!(state.status, 0);
+        fs::remove_dir_all(root).unwrap();
     }
 }

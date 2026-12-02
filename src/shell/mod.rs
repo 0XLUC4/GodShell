@@ -1,6 +1,9 @@
 //! The shell of GodShell: its own language and commands, no other shell underneath.
 
 pub mod builtins;
+pub mod extra;
+pub mod linux;
+pub mod more;
 pub mod parse;
 pub mod pty;
 pub mod run;
@@ -18,6 +21,10 @@ pub struct State {
     /// Exit status of the last command, `$?`.
     pub status: i32,
     pub history: Vec<String>,
+    /// Folders `pushd` left behind, the last one first to come back with `popd`.
+    pub dir_stack: Vec<PathBuf>,
+    /// Names typed instead of a command, with the words they stand for.
+    pub aliases: BTreeMap<String, String>,
     /// Width of the output, in characters, for `ls` to lay out its columns.
     pub columns: usize,
 }
@@ -29,6 +36,8 @@ impl State {
             vars: std::env::vars().collect(),
             status: 0,
             history: Vec::new(),
+            dir_stack: Vec::new(),
+            aliases: BTreeMap::new(),
             columns: 100,
         }
     }
@@ -303,11 +312,17 @@ fn common_prefix(choices: &[String]) -> String {
 
 /// Commands starting with `prefix`: the built-in ones, then the programs on `PATH`.
 fn commands(prefix: &str, state: &State) -> Vec<String> {
-    let mut found: Vec<String> = builtins::COMMANDS
-        .iter()
+    let mut found: Vec<String> = builtins::all()
         .filter(|(name, _)| starts_with(name, prefix))
         .map(|(name, _)| (*name).to_owned())
         .collect();
+    found.extend(
+        state
+            .aliases
+            .keys()
+            .filter(|name| starts_with(name, prefix))
+            .cloned(),
+    );
     found.extend(
         programs(state)
             .iter()

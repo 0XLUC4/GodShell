@@ -23,10 +23,38 @@ GodShell does not wrap PowerShell, cmd or Bash. It parses and runs command lines
 
 | Area | Commands |
 | --- | --- |
-| Files | `ls` `cd` `pwd` `cat` `cp` `mv` `rm` `mkdir` `touch` |
-| Text | `echo` `grep` `head` `tail` `sort` `uniq` `wc` |
-| Environment | `env` `export` `unset` `which` |
+| Files | `ls` `cd` `pwd` `cat` `cp` `mv` `rm` `mkdir` `touch` `rmdir` `ln` `readlink` `realpath` `basename` `dirname` `stat` `chmod` `chown` `chgrp` `du` `tree` `find` `pushd` `popd` `dirs` `dd` `file` `mktemp` `split` `shred` `truncate` `unlink` |
+| Text | `echo` `grep` `head` `tail` `sort` `uniq` `wc` `cut` `tr` `tee` `diff` `cmp` `less` `more` `base64` `expand` `fold` `nl` `paste` `printf` `seq` `shuf` `tac` `xargs` `xxd` `join` `od` `column` `md5sum` `sha1sum` `sha256sum` |
+| Environment | `env` `export` `unset` `which` `type` `printenv` `whereis` `man` |
+| System | `date` `uname` `hostname` `whoami` `sleep` `timeout` `true` `false` `df` `free` `top` `pgrep` `pkill` `killall` `id` `groups` `who` `users` `nice` `renice` `nohup` (and `ps` `kill` on Windows) |
+| Shell | `test` `[` `alias` `unalias` `read` `source` `.` `eval` `exec` |
+| Jobs | `jobs` `fg` `bg` `wait` |
 | Session | `clear` `history` `help` `exit` |
+
+`top` prints a snapshot (there is no live refresh), and the job commands have no background jobs to work on because `&` is not a connector.
+
+### Coming from Windows `cmd`
+
+Everything `cmd` has is here under its Linux name, written in Rust so it works the same on Windows, Linux and macOS:
+
+| `cmd` | GodShell | `cmd` | GodShell |
+| --- | --- | --- | --- |
+| `dir` | `ls` | `fc`, `comp` | `diff`, `cmp` |
+| `cd`, `chdir` | `cd` | `find` (text) | `grep` |
+| `cls` | `clear` | `findstr` | `grep` |
+| `copy`, `xcopy` | `cp` (`-r` for folders) | `more` | `more`, `less` |
+| `move`, `ren` | `mv` | `sort` | `sort` |
+| `del`, `erase` | `rm` | `where` | `which` |
+| `md` | `mkdir` | `tree` | `tree` |
+| `rd` | `rmdir` | `attrib` | `chmod` |
+| `mklink` | `ln -s` | `hostname`, `whoami` | `hostname`, `whoami` |
+| `type` (a file) | `cat` | `ver` | `uname` |
+| `pushd`, `popd` | `pushd`, `popd` | `date`, `time` | `date` (UTC) |
+| `path` | `printenv PATH` | `timeout` | `sleep` |
+| `set` | `env`, `export` | `tasklist`, `taskkill` | `ps`, `kill` |
+| `rem` | `#` | `exit` | `exit` |
+
+Not built in: `for`, `if`, `goto`, `call` and `setlocal` (batch scripting; GodShell has `&&`, `||` and `;`), `assoc`, `ftype`, `color`, `title`, `prompt`, `vol` and `pause`. Network tools such as `ping` and `ipconfig` are programs, not builtins, and run from your `PATH`.
 
 ## Examples
 
@@ -34,6 +62,8 @@ GodShell does not wrap PowerShell, cmd or Bash. It parses and runs command lines
 ls src | grep .rs | wc -l
 export NAME=GodShell && echo "Hello $NAME"
 cat notes.txt | sort | uniq > sorted.txt
+find src -name '*.rs' | tee files.txt | wc -l
+echo a,b,c | cut -d , -f 2
 cargo build 2> errors.log || echo "Build failed: $?"
 ```
 

@@ -2007,8 +2007,13 @@ dependencies = [
  "alacritty_terminal",
  "async-channel",
  "gpui-kit",
+ "libc",
+ "md-5",
  "portable-pty",
  "serde_json",
+ "sha1_smol",
+ "sha2 0.10.9",
+ "sysinfo",
  "unicode-width",
  "winresource",
 ]

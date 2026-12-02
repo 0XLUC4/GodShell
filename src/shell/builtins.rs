@@ -56,8 +56,17 @@ pub const COMMANDS: [(&str, &str); 24] = [
     ),
 ];
 
+/// Every built-in, the ones here, the ones in `extra` and the ones in `more`.
+pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    COMMANDS
+        .iter()
+        .chain(super::extra::COMMANDS.iter())
+        .chain(super::more::COMMANDS.iter())
+        .chain(super::linux::COMMANDS.iter())
+}
+
 pub fn is_builtin(name: &str) -> bool {
-    COMMANDS.iter().any(|(command, _)| *command == name)
+    all().any(|(command, _)| *command == name)
 }
 
 /// What a command asks of the window, beyond its output.
@@ -74,7 +83,7 @@ pub struct Io<'a> {
     pub effects: &'a mut Effects,
 }
 
-type Outcome = Result<i32, String>;
+pub(super) type Outcome = Result<i32, String>;
 
 /// Run the built-in `args[0]`; errors go to `err`, the exit status comes back.
 pub fn run(args: &[String], io: Io, err: &mut Vec<u8>, state: &mut State) -> i32 {
@@ -108,7 +117,9 @@ pub fn run(args: &[String], io: Io, err: &mut Vec<u8>, state: &mut State) -> i32
         "head" | "tail" => head_tail(rest, io, state, name == "head"),
         "help" => {
             say(io.out, "\x1b[1mGodShell commands\x1b[0m");
-            for (_, usage) in COMMANDS {
+            let mut commands: Vec<_> = all().collect();
+            commands.sort_by_key(|(name, _)| *name);
+            for (_, usage) in commands {
                 say(io.out, &format!("  {usage}"));
             }
             say(io.out, "\nAny other name runs the program found in PATH.");
@@ -145,7 +156,7 @@ pub fn run(args: &[String], io: Io, err: &mut Vec<u8>, state: &mut State) -> i32
         }
         "wc" => wc(rest, io, state),
         "which" => which(rest, io, state),
-        _ => Err(format!("unknown built-in {name}")),
+        _ => super::extra::run(name, rest, io, state),
     };
     outcome.unwrap_or_else(|message| {
         let _ = writeln!(err, "{name}: {message}");
@@ -153,13 +164,13 @@ pub fn run(args: &[String], io: Io, err: &mut Vec<u8>, state: &mut State) -> i32
     })
 }
 
-fn say(out: &mut Vec<u8>, line: &str) {
+pub(super) fn say(out: &mut Vec<u8>, line: &str) {
     out.extend_from_slice(line.as_bytes());
     out.push(b'\n');
 }
 
 /// Single-letter flags (`-la` is `l` and `a`), then the other arguments.
-fn split_flags(args: &[String]) -> (String, Vec<&String>) {
+pub(super) fn split_flags(args: &[String]) -> (String, Vec<&String>) {
     let mut flags = String::new();
     let mut rest = Vec::new();
     let mut ended = false;
@@ -179,7 +190,7 @@ fn split_flags(args: &[String]) -> (String, Vec<&String>) {
 }
 
 /// The text of the files named, or the input when there are none.
-fn text_of(files: &[&String], input: Option<Vec<u8>>, state: &State) -> Result<String, String> {
+pub(super) fn text_of(files: &[&String], input: Option<Vec<u8>>, state: &State) -> Result<String, String> {
     if files.is_empty() {
         return Ok(String::from_utf8_lossy(&input.unwrap_or_default()).into_owned());
     }
@@ -209,6 +220,12 @@ fn cd(args: &[String], state: &mut State) -> Outcome {
         Some("-") => PathBuf::from(state.var("OLDPWD").ok_or("no previous folder")?),
         Some(path) => state.resolve(path),
     };
+    go(state, target)?;
+    Ok(0)
+}
+
+/// Make `target` the current folder, remembering the old one as `OLDPWD`.
+pub(super) fn go(state: &mut State, target: PathBuf) -> Result<(), String> {
     let target = target
         .canonicalize()
         .map_err(|err| format!("{}: {err}", target.display()))?;
@@ -218,7 +235,7 @@ fn cd(args: &[String], state: &mut State) -> Outcome {
     let old = state.cwd.to_string_lossy().into_owned();
     state.vars.insert("OLDPWD".to_owned(), old);
     state.cwd = clean(target);
-    Ok(0)
+    Ok(())
 }
 
 fn echo(args: &[String], io: Io) -> Outcome {
@@ -333,7 +350,7 @@ fn head_tail(args: &[String], io: Io, state: &State, head: bool) -> Outcome {
 }
 
 /// How a file name shows in a listing, and its width: folders bold blue, programs green.
-fn styled_name(path: &Path, name: &str) -> (String, usize) {
+pub(super) fn styled_name(path: &Path, name: &str) -> (String, usize) {
     let meta = fs::symlink_metadata(path);
     let link = meta
         .as_ref()
@@ -367,7 +384,7 @@ fn is_program(path: &Path, _meta: Option<&fs::Metadata>) -> bool {
     matches!(ext.as_deref(), Some("exe" | "bat" | "cmd" | "com" | "ps1"))
 }
 
-fn human_size(bytes: u64) -> String {
+pub(super) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut size = bytes as f64;
     let mut unit = 0;
@@ -383,7 +400,7 @@ fn human_size(bytes: u64) -> String {
 }
 
 /// Year, month and day of a number of days since 1970-01-01 (Howard Hinnant's algorithm).
-fn civil_date(days: i64) -> (i64, u32, u32) {
+pub(super) fn civil_date(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);
