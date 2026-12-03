@@ -146,17 +146,27 @@ impl State {
             .flat_map(|folder| candidates(folder.join(name)))
             // Windows only runs files with a program ending.
             .find(|path| path.is_file() && (cfg!(not(windows)) || path.extension().is_some()))
-            .or_else(|| windows_program(name, &extensions))
+            .or_else(|| installed_program(name, &extensions))
     }
 }
 
 /// Git and editors can be installed before the running shell sees an updated PATH.
 #[cfg(windows)]
-fn windows_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
+fn installed_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
+    windows_program(name, extensions, windows_program_folders())
+}
+
+#[cfg(windows)]
+fn windows_program(
+    name: &str,
+    extensions: &[String],
+    program_folders: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
     // `vi` is the same editor under another name; Git only ships `vim.exe`.
     let lower = name.to_ascii_lowercase();
     if lower == "git" {
-        return windows_program_folders()
+        return program_folders
+            .into_iter()
             .map(|folder| folder.join("Git").join("cmd").join("git.exe"))
             .find(|path| path.is_file());
     }
@@ -171,13 +181,15 @@ fn windows_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
             folders.push(folder);
         }
     }
-    for programs in windows_program_folders() {
+    for programs in program_folders {
         add(
             &mut folders,
             Some(programs.join("Git").join("usr").join("bin")),
         );
         add(&mut folders, Some(programs.join("Git").join("bin")));
         add(&mut folders, Some(programs.join("Neovim").join("bin")));
+        // Recent Vim installers put vim.exe directly in the installation directory.
+        add(&mut folders, Some(programs.join("Vim")));
         add(&mut folders, Some(programs.join("Vim").join("vim91")));
         add(&mut folders, Some(programs.join("Vim").join("vim90")));
         // Any other Vim version folder.
@@ -191,8 +203,12 @@ fn windows_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
     }
     add(
         &mut folders,
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("Programs").join("Neovim").join("bin")),
+        std::env::var_os("LOCALAPPDATA").map(|dir| {
+            PathBuf::from(dir)
+                .join("Programs")
+                .join("Neovim")
+                .join("bin")
+        }),
     );
     add(
         &mut folders,
@@ -222,7 +238,7 @@ fn windows_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn windows_program(_: &str, _: &[String]) -> Option<PathBuf> {
+fn installed_program(_: &str, _: &[String]) -> Option<PathBuf> {
     None
 }
 
@@ -232,6 +248,20 @@ fn windows_program_folders() -> impl Iterator<Item = PathBuf> {
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
         .chain(std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs")))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn finds_vim_at_the_installation_root() {
+    let root = std::env::temp_dir().join(format!("godshell-vim-{}", std::process::id()));
+    let vim = root.join("Vim").join("vim.exe");
+    std::fs::create_dir_all(vim.parent().unwrap()).unwrap();
+    std::fs::write(&vim, []).unwrap();
+    let found = windows_program("vim", &[".exe".into()], [root.clone()]);
+    std::fs::remove_file(&vim).unwrap();
+    std::fs::remove_dir(vim.parent().unwrap()).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    assert_eq!(found, Some(vim));
 }
 
 /// Endings Windows tries after a program name (`git` is `git.exe`); none elsewhere.
