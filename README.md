@@ -8,14 +8,15 @@
   A desktop terminal with its own shell, written in pure Rust.
 </p>
 
-GodShell does not wrap PowerShell, cmd or Bash. It parses and runs command lines itself, ships its core commands as builtins, and launches external programs from your `PATH` in a pseudo-terminal.
+GodShell does not wrap PowerShell, cmd or Bash. It parses and runs command lines itself, ships its core commands as builtins, and launches external programs from your `PATH` in a pseudo-terminal. Vim and Neovim installed outside `PATH` are found too: Git's `vim`, Vim, Neovim.
 
 ## Features
 
-- **Native UI** built with GPUI, with light and dark themes.
+- **Native UI** built with GPUI, with light and dark themes that follow the program running: open a light or dark CLI and the window takes its side.
 - **Own shell language** with quotes, variables, `~` expansion and `*` / `?` wildcards.
 - **Pipes and redirections**: `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`.
 - **Command chaining**: `;`, `&&`, `||`.
+- **Full-screen programs**: `vim`, `nvim`, `claude`, `ssh` and the rest run in a real terminal, mouse wheel included when they ask for it. In full-screen programs, GodShell sends Ctrl+W, Ctrl+T and Ctrl+V to the program. Use Ctrl+Shift+W/T for tabs and Ctrl+Shift+V to paste.
 - **Word of God**: press `F7` to latch the looping CPU counter shown in the title bar and type the word it picks, with the same algorithm and [vocabulary](https://github.com/cia-foundation/TempleOS/blob/archive/Adam/God/Vocab.DD) as TempleOS (public domain).
 - **Persistent session settings**: theme, font size, window size and up to 2,000 history entries.
 

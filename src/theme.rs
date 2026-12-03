@@ -128,3 +128,8 @@ pub fn rgba(r: u8, g: u8, b: u8) -> Hsla {
 pub struct Dark(pub bool);
 
 impl Global for Dark {}
+
+/// The theme chosen by hand; the running program may borrow the window for its own.
+pub struct PreferredDark(pub bool);
+
+impl Global for PreferredDark {}

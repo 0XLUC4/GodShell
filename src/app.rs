@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use crate::settings::{MIN_SIZE, Settings};
 use crate::terminal::{History, TermFont, Terminal, TerminalEvent};
-use crate::theme::{Dark, Palette};
+use crate::theme::{Dark, Palette, PreferredDark};
 
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
 const TAB_HEIGHT: f32 = 30.0;
@@ -75,6 +75,7 @@ impl GodShell {
             size: settings.font_size,
         });
         apply_theme(settings.dark, window, cx);
+        cx.set_global(PreferredDark(settings.dark));
         let this = cx.entity().downgrade();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             let Some(this) = this.upgrade() else {
@@ -151,10 +152,12 @@ impl GodShell {
     fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mods = key.modifiers;
         let ctrl = mods.control && !mods.alt && !mods.platform;
+        let full_screen = self.tabs.get(self.active)
+            .is_some_and(|tab| tab.read(cx).program_uses_alternate_screen());
         let count = self.tabs.len().max(1);
         match key.key.as_str() {
-            "t" if ctrl && !mods.shift => self.open_tab(window, cx),
-            "w" if ctrl && !mods.shift => self.close_tab(self.active, window, cx),
+            "t" if ctrl && (mods.shift || !full_screen) => self.open_tab(window, cx),
+            "w" if ctrl && (mods.shift || !full_screen) => self.close_tab(self.active, window, cx),
             "tab" if ctrl && mods.shift => self.show((self.active + count - 1) % count, window, cx),
             "tab" if ctrl => self.show((self.active + 1) % count, window, cx),
             "=" | "+" if ctrl => self.zoom(1.0, cx),
@@ -193,6 +196,7 @@ impl GodShell {
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = !cx.global::<Dark>().0;
+        cx.set_global(PreferredDark(dark));
         apply_theme(dark, window, cx);
         for tab in &self.tabs {
             tab.update(cx, |_, cx| cx.notify());
@@ -209,7 +213,9 @@ impl GodShell {
         let size = (f32::from(size.width), f32::from(size.height));
         let usable = size.0 >= MIN_SIZE.0 && size.1 >= MIN_SIZE.1;
         Settings {
-            dark: cx.global::<Dark>().0,
+            dark: cx
+                .try_global::<PreferredDark>()
+                .map_or_else(|| cx.global::<Dark>().0, |preferred| preferred.0),
             font_size: cx.global::<TermFont>().size,
             history: cx.global::<History>().0.clone(),
             size: usable.then_some(size),
@@ -292,7 +298,7 @@ impl GodShell {
                             .group_hover(group, |style| style.opacity(1.0))
                     })
                     .hover(|style| style.bg(p.hover))
-                    .tooltip(tooltip("Close tab  Ctrl+W"))
+                    .tooltip(tooltip("Close tab  Ctrl+Shift+W"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_tab(index, window, cx);
@@ -328,7 +334,7 @@ impl GodShell {
             .child(
                 bar_button("new-tab", "godshell/plus.svg", &p)
                     .ml_1()
-                    .tooltip(tooltip("New tab  Ctrl+T"))
+                    .tooltip(tooltip("New tab  Ctrl+Shift+T"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_tab(window, cx))),
             )
             .child(drag_area())
@@ -375,7 +381,7 @@ impl Render for GodShell {
     }
 }
 
-fn apply_theme(dark: bool, window: &mut Window, cx: &mut App) {
+pub(crate) fn apply_theme(dark: bool, window: &mut Window, cx: &mut App) {
     cx.set_global(Dark(dark));
     let mode = if dark {
         ThemeMode::Dark

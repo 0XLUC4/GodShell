@@ -145,7 +145,80 @@ impl State {
             .flat_map(|folder| candidates(folder.join(name)))
             // Windows only runs files with a program ending.
             .find(|path| path.is_file() && (cfg!(not(windows)) || path.extension().is_some()))
+            .or_else(|| editor_program(name, &extensions))
     }
+}
+
+/// Vim and Neovim, which Windows installs outside `PATH` but everyone expects: Git's vim,
+/// Vim, Neovim. Other programs are still found on `PATH` only.
+#[cfg(windows)]
+fn editor_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
+    // `vi` is the same editor under another name; Git only ships `vim.exe`.
+    let lower = name.to_ascii_lowercase();
+    let names: &[&str] = match lower.as_str() {
+        "vim" | "vi" => &["vim"],
+        "nvim" => &["nvim"],
+        _ => return None,
+    };
+    let mut folders: Vec<PathBuf> = Vec::new();
+    fn add(folders: &mut Vec<PathBuf>, folder: Option<PathBuf>) {
+        if let Some(folder) = folder {
+            folders.push(folder);
+        }
+    }
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        let Some(programs) = std::env::var_os(key).map(PathBuf::from) else {
+            continue;
+        };
+        add(&mut folders, Some(programs.join("Git").join("usr").join("bin")));
+        add(&mut folders, Some(programs.join("Git").join("bin")));
+        add(&mut folders, Some(programs.join("Neovim").join("bin")));
+        add(&mut folders, Some(programs.join("Vim").join("vim91")));
+        add(&mut folders, Some(programs.join("Vim").join("vim90")));
+        // Any other Vim version folder.
+        if let Ok(entries) = std::fs::read_dir(programs.join("Vim")) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                }
+            }
+        }
+    }
+    add(
+        &mut folders,
+        std::env::var_os("LOCALAPPDATA")
+            .map(|dir| PathBuf::from(dir).join("Programs").join("Neovim").join("bin")),
+    );
+    add(
+        &mut folders,
+        std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("nvim").join("bin")),
+    );
+    add(
+        &mut folders,
+        std::env::var_os("USERPROFILE").map(|dir| PathBuf::from(dir).join("scoop").join("shims")),
+    );
+    add(
+        &mut folders,
+        std::env::var_os("ProgramData")
+            .map(|dir| PathBuf::from(dir).join("chocolatey").join("bin")),
+    );
+    add(&mut folders, Some(PathBuf::from("C:\\msys64\\usr\\bin")));
+    for folder in folders {
+        for name in names {
+            for extension in std::iter::once("").chain(extensions.iter().map(String::as_str)) {
+                let path = folder.join(format!("{name}{extension}"));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn editor_program(_: &str, _: &[String]) -> Option<PathBuf> {
+    None
 }
 
 /// Endings Windows tries after a program name (`git` is `git.exe`); none elsewhere.
@@ -323,6 +396,12 @@ fn commands(prefix: &str, state: &State) -> Vec<String> {
             .filter(|name| starts_with(name, prefix))
             .cloned(),
     );
+    // Vim may come from outside PATH (Git for Windows); offer it all the same.
+    for name in ["nvim", "vi", "vim"] {
+        if starts_with(name, prefix) && state.find_program(name).is_some() {
+            found.push(name.to_owned());
+        }
+    }
     found.extend(
         programs(state)
             .iter()

@@ -25,7 +25,7 @@ use crate::settings::MAX_HISTORY;
 use crate::shell::pty::{PtyJob, PtyOutput, interactive};
 use crate::shell::run::{Job, Output};
 use crate::shell::{self, State};
-use crate::theme::{Palette, alpha};
+use crate::theme::{Dark, Palette, PreferredDark, alpha};
 
 /// Space left of the text.
 const PAD_X: f32 = 14.0;
@@ -215,6 +215,8 @@ pub struct Terminal {
     follow: bool,
     selection: Option<Selection>,
     selecting: bool,
+    /// The mouse press sent to the program, which waits for its release: button, col, row.
+    pressed: Option<(u8, usize, usize)>,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
@@ -262,6 +264,7 @@ impl Terminal {
             follow: true,
             selection: None,
             selecting: false,
+            pressed: None,
         };
         let welcome = format!(
             "\x1b[2m{} {}  ·  type help for the commands\x1b[0m\r\n",
@@ -313,10 +316,11 @@ impl Terminal {
             let reply = match event {
                 Event::PtyWrite(text) => text,
                 Event::ColorRequest(index, format) => {
-                    let color = if index == NamedColor::Background as usize {
-                        palette.bg
-                    } else {
-                        palette.term_text()
+                    let color = match index {
+                        10 => palette.term_text(),
+                        11 => palette.bg,
+                        0..=15 => palette.indexed(index as u8),
+                        _ => palette.term_text(),
                     };
                     format(to_rgb(color))
                 }
@@ -386,6 +390,10 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn program_uses_alternate_screen(&self) -> bool {
+        self.pty().is_some() && self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     /// Answer a key before anything else sees it; `true` when it was used.
     pub fn key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
         let mods = key.modifiers;
@@ -397,7 +405,7 @@ impl Terminal {
             cx.notify();
             return true;
         }
-        if ctrl && name == "v" {
+        if ctrl && name == "v" && (mods.shift || !self.program_uses_alternate_screen()) {
             self.paste_clipboard(cx);
             return true;
         }
@@ -407,7 +415,7 @@ impl Terminal {
             return true;
         }
         // Full-screen programs (`vim`, `htop`…) keep F7 for themselves.
-        if name == "f7" && mods == Modifiers::default() && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+        if name == "f7" && mods == Modifiers::default() && !self.program_uses_alternate_screen() {
             self.type_text(&format!("{} ", crate::bible::god_word()), cx);
             return true;
         }
@@ -889,6 +897,144 @@ impl Terminal {
         Cell { row, col }
     }
 
+    /// The background a full-screen program paints over most of the screen, when it pins one.
+    fn program_background(&self, palette: &Palette) -> Option<Rgb> {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let total = self.size.columns.saturating_mul(self.size.lines);
+        if total == 0 {
+            return None;
+        }
+        let mut colors: Vec<((u8, u8, u8), usize)> = Vec::new();
+        for line in 0..self.size.lines as i32 {
+            for column in 0..self.size.columns {
+                let cell = &self.term.grid()[GridLine(line)][Column(column)];
+                let rgb = match cell.bg {
+                    Color::Spec(rgb) => rgb,
+                    Color::Indexed(index) => to_rgb(palette.indexed(index)),
+                    Color::Named(_) => continue,
+                };
+                let key = (rgb.r, rgb.g, rgb.b);
+                if let Some((_, count)) = colors.iter_mut().find(|(seen, _)| *seen == key) {
+                    *count += 1;
+                } else if colors.len() < 16 {
+                    colors.push((key, 1));
+                }
+            }
+        }
+        colors
+            .into_iter()
+            .filter(|(_, count)| count * 5 >= total)
+            .max_by_key(|(_, count)| *count)
+            .map(|((r, g, b), _)| Rgb { r, g, b })
+    }
+
+    /// Take the light or dark chrome of the program running, and give it back when it leaves.
+    fn adapt_theme(&mut self, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) {
+        let preferred = cx
+            .try_global::<PreferredDark>()
+            .map_or_else(|| cx.global::<Dark>().0, |preferred| preferred.0);
+        let dark = self
+            .program_background(palette)
+            .map_or(preferred, |rgb| luminance(rgb) < 0.5);
+        if dark != cx.global::<Dark>().0 {
+            crate::app::apply_theme(dark, window, cx);
+            // The tab may not be the whole window: tell it to redraw its title bar too.
+            cx.emit(TerminalEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// The wheel belongs to the program in the PTY: a mouse report when it asked for the
+    /// mouse, arrow keys in the alternate screen as other terminals do. `false` leaves
+    /// the wheel to the scrollback.
+    fn wheel(&mut self, row: usize, col: usize, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let mode = self.term.mode();
+        let lines = match event.delta {
+            ScrollDelta::Lines(point) => f64::from(point.y),
+            ScrollDelta::Pixels(point) => {
+                f64::from(f32::from(point.y) / f32::from(self.metrics.line_height))
+            }
+        };
+        let up = lines > 0.0;
+        if lines == 0.0 {
+            return false;
+        }
+        let mouse = mode.intersects(
+            TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
+        );
+        if !mouse && !mode.contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let steps = lines.abs().round().clamp(1.0, 3.0) as usize;
+        let mut bytes = Vec::new();
+        for _ in 0..steps {
+            if mouse {
+                bytes.extend(self.mouse_bytes(if up { 64 } else { 65 }, col, row, event.modifiers, false));
+            } else if up {
+                bytes.extend(if mode.contains(TermMode::APP_CURSOR) {
+                    b"\x1bOA".as_slice()
+                } else {
+                    b"\x1b[A".as_slice()
+                });
+            } else {
+                bytes.extend(if mode.contains(TermMode::APP_CURSOR) {
+                    b"\x1bOB".as_slice()
+                } else {
+                    b"\x1b[B".as_slice()
+                });
+            }
+        }
+        if let Some(job) = self.pty() {
+            job.write(&bytes);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The report for a mouse button: xterm's SGR form, or the older one. `release` only
+    /// differs in the SGR form; `code` carries the button and the wheel bits.
+    fn mouse_bytes(
+        &self,
+        code: u8,
+        col: usize,
+        row: usize,
+        modifiers: Modifiers,
+        release: bool,
+    ) -> Vec<u8> {
+        report(
+            self.term.mode().contains(TermMode::SGR_MOUSE),
+            code,
+            col,
+            row,
+            modifiers,
+            release,
+        )
+    }
+
+    /// Whether the program in the PTY asked for the mouse. Shift still selects text.
+    fn wants_mouse(&self) -> bool {
+        self.term.mode().contains(TermMode::MOUSE_MODE) && self.pty().is_some()
+    }
+
+    fn send_mouse(&self, bytes: &[u8]) {
+        if let Some(job) = self.pty() {
+            job.write(bytes);
+        }
+    }
+
+    /// The xterm button code of a GPUI mouse button.
+    fn button_code(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            // Back and forward keys are not mouse presses; xterm has no code for them.
+            MouseButton::Navigate(_) => 3,
+        }
+    }
+
     /// Select the word under a double click, or the row under a triple click.
     fn select_at(&mut self, cell: Cell, clicks: usize) {
         let (glyphs, _) = self.row(cell.row);
@@ -927,6 +1073,20 @@ impl Terminal {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     let cell = this.cell(index, event.position.x);
+                    // A program that asked for the mouse gets the click; Shift still selects.
+                    if this.wants_mouse() && !event.modifiers.shift {
+                        let bytes = this.mouse_bytes(
+                            Self::button_code(event.button),
+                            cell.col,
+                            index,
+                            event.modifiers,
+                            false,
+                        );
+                        this.pressed = Some((Self::button_code(event.button), cell.col, index));
+                        this.send_mouse(&bytes);
+                        cx.notify();
+                        return;
+                    }
                     if event.click_count >= 2 {
                         this.select_at(cell, event.click_count);
                         this.selecting = false;
@@ -941,15 +1101,40 @@ impl Terminal {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let cell = this.cell(index, event.position.x);
+                if this.wants_mouse()
+                    && !event.modifiers.shift
+                    && let Some(button) = event.pressed_button
+                    && this
+                        .term
+                        .mode()
+                        .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+                {
+                    let bytes = this.mouse_bytes(
+                        32 + Self::button_code(button),
+                        cell.col,
+                        index,
+                        event.modifiers,
+                        false,
+                    );
+                    this.pressed = Some((Self::button_code(button), cell.col, index));
+                    this.send_mouse(&bytes);
+                    return;
+                }
                 if !this.selecting || event.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                let cell = this.cell(index, event.position.x);
                 if let Some(selection) = &mut this.selection
                     && selection.head != cell
                 {
                     selection.head = cell;
                     cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                let cell = this.cell(index, event.position.x);
+                if this.wheel(index, cell.col, event, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .into_any_element()
@@ -968,14 +1153,33 @@ impl RowPainter<'_> {
     }
 
     fn quad(&self, col: f32, top: f32, width: f32, height: f32, color: Hsla) -> Div {
+        self.rect(col, top, width, height, color, 0.5, 0.0)
+    }
+
+    /// A block or box-drawing shape: a hair wider and taller, so shapes side by side and
+    /// row over row meet with no seam of the background showing through.
+    fn shape_quad(&self, col: f32, top: f32, width: f32, height: f32, color: Hsla) -> Div {
+        self.rect(col, top, width, height, color, 1.0, 1.0)
+    }
+
+    fn rect(
+        &self,
+        col: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        color: Hsla,
+        wide: f32,
+        tall: f32,
+    ) -> Div {
         let cell = self.metrics.char_width;
         let line = self.metrics.line_height;
         div()
             .absolute()
             .left(px(PAD_X) + cell * col)
             .top(line * top)
-            .w(cell * width)
-            .h(line * height)
+            .w(cell * width + px(wide))
+            .h(line * height + px(tall))
             .bg(color)
     }
 
@@ -1052,7 +1256,7 @@ impl RowPainter<'_> {
             if let Some(shapes) = shapes {
                 for (left, top, width, height, opacity) in shapes {
                     let color = alpha(fg, fg.a * opacity);
-                    back.push(self.quad(col as f32 + left, top, width, height, color));
+                    back.push(self.shape_quad(col as f32 + left, top, width, height, color));
                 }
             } else if on_cursor || glyph.wide || symbol {
                 front.push(self.text(&glyph.text, glyph.style, col, Some(fg)));
@@ -1332,6 +1536,7 @@ impl Render for Terminal {
             }
         }
         self.focused = self.focus.is_focused(window);
+        self.adapt_theme(&palette, window, cx);
         self.lay_out();
         let count = self.row_count();
         if std::mem::take(&mut self.follow) && count > 0 {
@@ -1366,6 +1571,10 @@ impl Render for Terminal {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    if let Some((code, col, row)) = this.pressed.take() {
+                        let bytes = this.mouse_bytes(code, col, row, Modifiers::default(), true);
+                        this.send_mouse(&bytes);
+                    }
                     this.selecting = false;
                     let empty = this
                         .selection
@@ -1478,6 +1687,44 @@ fn pty_key(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(text.into_bytes())
+}
+
+/// The modifier bits of an xterm mouse report: Shift, Alt, then Ctrl.
+fn mouse_modifiers(modifiers: Modifiers) -> u8 {
+    u8::from(modifiers.shift) * 4 + u8::from(modifiers.alt) * 8 + u8::from(modifiers.control) * 16
+}
+
+/// An xterm mouse report: SGR form (`\e[<b;x;yM`) or the older three bytes; `release`
+/// ends with `m` in the SGR form and reports button 3 in the old one.
+fn report(
+    sgr: bool,
+    code: u8,
+    col: usize,
+    row: usize,
+    modifiers: Modifiers,
+    release: bool,
+) -> Vec<u8> {
+    let button = code + mouse_modifiers(modifiers);
+    if sgr {
+        format!(
+            "\x1b[<{};{};{}{}",
+            button,
+            col + 1,
+            row + 1,
+            if release { 'm' } else { 'M' }
+        )
+        .into_bytes()
+    } else {
+        let button = if release { 3 } else { button };
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32 + button,
+            32 + (col + 1).min(223) as u8,
+            32 + (row + 1).min(223) as u8,
+        ]
+    }
 }
 
 fn blank(cell: &GridCell) -> bool {
@@ -1671,6 +1918,19 @@ fn to_rgb(color: Hsla) -> Rgb {
     }
 }
 
+/// How bright a colour is, from 0 (black) to 1 (white), as the eye sees it.
+fn luminance(rgb: Rgb) -> f32 {
+    let channel = |value: u8| {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+}
+
 /// The folder as shown: the home folder as `~`.
 fn short_path(path: &std::path::Path) -> String {
     let full = path.to_string_lossy().into_owned();
@@ -1818,5 +2078,90 @@ mod tests {
         assert_eq!(text_in(&row, 0..usize::MAX), "file 漢");
         assert!(row[5].wide);
         assert_eq!(term.grid().cursor.point.line, GridLine(2));
+    }
+
+    #[test]
+    fn mouse_reports_use_the_sgr_form_when_asked() {
+        let none = Modifiers::default();
+        assert_eq!(report(true, 0, 4, 2, none, false), b"\x1b[<0;5;3M".to_vec());
+        assert_eq!(report(true, 0, 4, 2, none, true), b"\x1b[<0;5;3m".to_vec());
+        assert_eq!(report(true, 64, 0, 0, none, false), b"\x1b[<64;1;1M".to_vec());
+        // The old form: release is button 3, coordinates in a printable byte.
+        assert_eq!(
+            report(false, 0, 0, 0, none, true),
+            vec![0x1b, b'[', b'M', 35, 33, 33]
+        );
+        assert_eq!(
+            report(false, 65, 0, 0, none, false),
+            vec![0x1b, b'[', b'M', 97, 33, 33]
+        );
+    }
+
+    #[test]
+    fn light_and_dark_follow_luminance() {
+        assert!(luminance(Rgb { r: 8, g: 8, b: 8 }) < 0.5);
+        assert!(luminance(Rgb {
+            r: 250,
+            g: 250,
+            b: 250
+        }) > 0.5);
+    }
+
+    #[test]
+    #[ignore = "requires an installed Vim and a working pseudo-terminal"]
+    fn real_vim_saves_a_file_through_the_pty() {
+        use std::time::{Duration, Instant};
+        let mut state = State::new();
+        state.cwd = std::env::temp_dir();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("godshell-vim-{unique}.txt");
+        let invocation = crate::shell::parse::parse(&format!("vim -Nu NONE -i NONE -n {name}")).unwrap();
+        let (vim, args) = interactive(&invocation, &state).expect("install Vim or Git for Windows");
+        let mut job = PtyJob::start(&vim, &args, &state, 80, 24).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let size = Size {
+            columns: 80,
+            lines: 24,
+        };
+        let listener = Listener::default();
+        let mut term = Term::new(Config::default(), &size, listener.clone());
+        let mut processor: Processor = Processor::new();
+        let mut screen = Vec::new();
+        let mut typed = false;
+        while Instant::now() < deadline {
+            match job.events.try_recv() {
+                Ok(PtyOutput::Bytes(bytes)) => {
+                    processor.advance(&mut term, &bytes);
+                    for event in listener.0.borrow_mut().drain(..) {
+                        if let Event::PtyWrite(reply) = event {
+                            job.write(reply.as_bytes());
+                        }
+                    }
+                    screen.extend(bytes);
+                    if !typed && screen.windows(name.len()).any(|part| part == name.as_bytes()) {
+                        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+                        job.write(b":split\r\x17qiGodShell runs real Vim\x1b:wq\r");
+                        typed = true;
+                    }
+                }
+                Ok(PtyOutput::Exited(status)) => {
+                    job.close();
+                    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&screen));
+                    let path = state.cwd.join(name);
+                    let saved = std::fs::read_to_string(&path).unwrap();
+                    std::fs::remove_file(path).unwrap();
+                    assert_eq!(saved.trim_end(), "GodShell runs real Vim");
+                    return;
+                }
+                Ok(PtyOutput::Closed) | Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(async_channel::TryRecvError::Closed) => break,
+            }
+        }
+        panic!("Vim did not save and quit: {}", String::from_utf8_lossy(&screen));
     }
 }
