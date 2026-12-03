@@ -22,7 +22,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::ansi::{Line, Style, Tint};
 use crate::settings::MAX_HISTORY;
-use crate::shell::pty::{PtyJob, PtyOutput, interactive};
+use crate::shell::pty::{PtyJob, PtyOutput, interactive_call};
 use crate::shell::run::{Job, Output};
 use crate::shell::{self, State};
 use crate::theme::{Dark, Palette, PreferredDark, alpha};
@@ -167,6 +167,7 @@ enum Running {
         job: PtyJob,
         exit: Option<i32>,
         closed: bool,
+        after_install: Option<(String, Vec<String>)>,
     },
 }
 
@@ -629,21 +630,52 @@ impl Terminal {
             }
         };
         self.program_title = None;
-        if let Some((program, args)) = interactive(&parsed, &self.state) {
-            let size = self.size;
-            match PtyJob::start(&program, &args, &self.state, size.columns, size.lines) {
-                Ok(job) => self.watch_pty(job, cx),
-                Err(err) => {
-                    self.print(&format!("godshell: {err}\n"), true, cx);
-                    self.state.status = 126;
-                }
+        if let Some((name, args)) = interactive_call(&parsed, &self.state) {
+            if let Some(program) = shell::install::find_program(&name, &self.state) {
+                self.start_pty(&program, &args, None, cx);
+                cx.emit(TerminalEvent::Changed);
+                return;
             }
-        } else {
-            self.state.history = cx.global::<History>().0.clone();
-            self.state.columns = self.size.columns;
-            self.watch_piped(Job::start(parsed, self.state.clone()), cx);
+            if let Some(installer) = shell::install::for_command(&name) {
+                match installer {
+                    Ok(installer) => {
+                        self.print(
+                            &format!("godshell: installing {name}…\n"),
+                            false,
+                            cx,
+                        );
+                        self.start_pty(&installer.program, &installer.args, Some((name, args)), cx);
+                    }
+                    Err(err) => {
+                        self.print(&format!("godshell: {err}\n"), true, cx);
+                        self.state.status = 127;
+                    }
+                }
+                cx.emit(TerminalEvent::Changed);
+                return;
+            }
         }
+        self.state.history = cx.global::<History>().0.clone();
+        self.state.columns = self.size.columns;
+        self.watch_piped(Job::start(parsed, self.state.clone()), cx);
         cx.emit(TerminalEvent::Changed);
+    }
+
+    fn start_pty(
+        &mut self,
+        program: &std::path::Path,
+        args: &[String],
+        after_install: Option<(String, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let size = self.size;
+        match PtyJob::start(program, args, &self.state, size.columns, size.lines) {
+            Ok(job) => self.watch_pty(job, after_install, cx),
+            Err(err) => {
+                self.print(&format!("godshell: {err}\n"), true, cx);
+                self.state.status = 126;
+            }
+        }
     }
 
     /// Read what the job prints, in batches: one frame for all that came in meanwhile.
@@ -682,12 +714,18 @@ impl Terminal {
         cx.notify();
     }
 
-    fn watch_pty(&mut self, job: PtyJob, cx: &mut Context<Self>) {
+    fn watch_pty(
+        &mut self,
+        job: PtyJob,
+        after_install: Option<(String, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
         let events = job.events.clone();
         self.running = Some(Running::Pty {
             job,
             exit: None,
             closed: false,
+            after_install,
         });
         self._output = Some(cx.spawn(async move |this, cx| {
             while let Ok(first) = events.recv().await {
@@ -726,11 +764,32 @@ impl Terminal {
         if let Some(Running::Pty {
             exit: Some(status),
             closed: true,
+            after_install,
             ..
-        }) = &self.running
+        }) = &mut self.running
         {
-            self.state.status = *status;
+            let status = *status;
+            let after_install = after_install.take();
+            self.state.status = status;
             self.finish(cx);
+            if let Some((name, args)) = after_install {
+                if status != 0 {
+                    self.print(
+                        &format!("godshell: installation of {name} failed ({status})\n"),
+                        true,
+                        cx,
+                    );
+                } else if let Some(program) = shell::install::find_program(&name, &self.state) {
+                    self.start_pty(&program, &args, None, cx);
+                } else {
+                    self.print(
+                        &format!("godshell: {name} was not found after installation\n"),
+                        true,
+                        cx,
+                    );
+                    self.state.status = 127;
+                }
+            }
         }
         cx.notify();
     }
@@ -2118,8 +2177,12 @@ mod tests {
             .unwrap()
             .as_nanos();
         let name = format!("godshell-vim-{unique}.txt");
-        let invocation = crate::shell::parse::parse(&format!("vim -Nu NONE -i NONE -n {name}")).unwrap();
-        let (vim, args) = interactive(&invocation, &state).expect("install Vim or Git for Windows");
+        let invocation =
+            crate::shell::parse::parse(&format!("vim -Nu NONE -i NONE -n {name}")).unwrap();
+        let (program, args) = interactive_call(&invocation, &state).unwrap();
+        let vim = state
+            .find_program(&program)
+            .expect("install Vim or Git for Windows");
         let mut job = PtyJob::start(&vim, &args, &state, 80, 24).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let size = Size {

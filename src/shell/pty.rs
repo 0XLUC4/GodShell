@@ -2,7 +2,7 @@
 //! (`claude`, `vim`, `python`, `ssh`…): they see a real terminal, colours, size and keys.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_channel::{Receiver, Sender};
@@ -31,7 +31,7 @@ pub struct PtyJob {
 
 /// The program and its arguments when `line` is one plain program call, the kind that
 /// may want a terminal: no pipe, no redirection, no `&&`, not a built-in.
-pub fn interactive(line: &Line, state: &State) -> Option<(PathBuf, Vec<String>)> {
+pub fn interactive_call(line: &Line, state: &State) -> Option<(String, Vec<String>)> {
     let [(_, pipeline)] = line.as_slice() else {
         return None;
     };
@@ -41,13 +41,17 @@ pub fn interactive(line: &Line, state: &State) -> Option<(PathBuf, Vec<String>)>
     if !command.redirects.is_empty() {
         return None;
     }
-    let args: Vec<String> = command.words.iter().flat_map(|word| state.expand(word)).collect();
+    let args: Vec<String> = command
+        .words
+        .iter()
+        .flat_map(|word| state.expand(word))
+        .collect();
     let name = args.first()?;
     if builtins::is_builtin(name) {
         return None;
     }
-    let program = state.find_program(name)?;
-    Some((program, args[1..].to_vec()))
+    let mut args = args.into_iter();
+    Some((args.next()?, args.collect()))
 }
 
 fn size(columns: usize, rows: usize) -> PtySize {

@@ -2,6 +2,7 @@
 
 pub mod builtins;
 pub mod extra;
+pub mod install;
 pub mod linux;
 pub mod more;
 pub mod parse;
@@ -145,16 +146,20 @@ impl State {
             .flat_map(|folder| candidates(folder.join(name)))
             // Windows only runs files with a program ending.
             .find(|path| path.is_file() && (cfg!(not(windows)) || path.extension().is_some()))
-            .or_else(|| editor_program(name, &extensions))
+            .or_else(|| windows_program(name, &extensions))
     }
 }
 
-/// Vim and Neovim, which Windows installs outside `PATH` but everyone expects: Git's vim,
-/// Vim, Neovim. Other programs are still found on `PATH` only.
+/// Git and editors can be installed before the running shell sees an updated PATH.
 #[cfg(windows)]
-fn editor_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
+fn windows_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
     // `vi` is the same editor under another name; Git only ships `vim.exe`.
     let lower = name.to_ascii_lowercase();
+    if lower == "git" {
+        return windows_program_folders()
+            .map(|folder| folder.join("Git").join("cmd").join("git.exe"))
+            .find(|path| path.is_file());
+    }
     let names: &[&str] = match lower.as_str() {
         "vim" | "vi" => &["vim"],
         "nvim" => &["nvim"],
@@ -166,11 +171,11 @@ fn editor_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
             folders.push(folder);
         }
     }
-    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        let Some(programs) = std::env::var_os(key).map(PathBuf::from) else {
-            continue;
-        };
-        add(&mut folders, Some(programs.join("Git").join("usr").join("bin")));
+    for programs in windows_program_folders() {
+        add(
+            &mut folders,
+            Some(programs.join("Git").join("usr").join("bin")),
+        );
         add(&mut folders, Some(programs.join("Git").join("bin")));
         add(&mut folders, Some(programs.join("Neovim").join("bin")));
         add(&mut folders, Some(programs.join("Vim").join("vim91")));
@@ -217,8 +222,16 @@ fn editor_program(name: &str, extensions: &[String]) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn editor_program(_: &str, _: &[String]) -> Option<PathBuf> {
+fn windows_program(_: &str, _: &[String]) -> Option<PathBuf> {
     None
+}
+
+#[cfg(windows)]
+fn windows_program_folders() -> impl Iterator<Item = PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+        .chain(std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs")))
 }
 
 /// Endings Windows tries after a program name (`git` is `git.exe`); none elsewhere.

@@ -10,6 +10,8 @@
 
 GodShell does not wrap PowerShell, cmd or Bash. It parses and runs command lines itself, ships its core commands as builtins, and launches external programs from your `PATH` in a pseudo-terminal. Vim and Neovim installed outside `PATH` are found too: Git's `vim`, Vim, Neovim.
 
+Running `git` or `vim` directly from the prompt installs the program if needed, then runs the original command with its arguments. On Windows this uses WinGet (Windows App Installer) for the current user. On macOS it uses Homebrew. On Linux it uses APT, DNF, YUM, Pacman, Zypper, or APK, with `sudo` if needed.
+
 ## Features
 
 - **Native UI** built with GPUI, with light and dark themes that follow the program running: open a light or dark CLI and the window takes its side.
